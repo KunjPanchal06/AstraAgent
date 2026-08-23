@@ -1,101 +1,112 @@
 """
-tools.py — Stub tool registry for the ReAct agent.
+tools.py — Bridge between the ReAct agent loop and the real tool library.
 
-Provides a TOOL_REGISTRY with a common interface (fn(args: dict) -> str) so
-Student A's real tools can be swapped in as drop-in replacements later.
-The agent never imports this module directly; it only interacts through
-the run_tool() dispatcher and the tool_descriptions() string.
+Previously this module contained stub/placeholder tool implementations.
+Now it delegates entirely to ``backend.tools.registry``, keeping the same
+public API so ``react_agent.py`` requires zero import changes.
+
+Public interface (unchanged):
+    tool_descriptions() -> str   — formatted tool list for the system prompt
+    run_tool(name, args) -> str  — execute a tool, always returns a string
+
+History:
+    - Original: stub calculator + fake_search (placeholder for Student A).
+    - Replaced: now delegates to the real tool registry built by Student A.
 """
 
 import json
+from dotenv import load_dotenv
 
-# ---------------------------------------------------------------------------
-# Individual tool implementations
-# ---------------------------------------------------------------------------
+# Load .env BEFORE importing the registry — the registry initializes tools
+# at import time, and WebSearchTool reads SERPAPI_API_KEY from os.environ
+# during __init__.  Without this, the key won't be found.
+load_dotenv()
 
-
-def calculator(args: dict) -> str:
-    """
-    Evaluate a mathematical expression and return the result as a string.
-
-    TODO (Student A): Replace this with a safe sandboxed evaluator (e.g.
-    numexpr or a custom AST-walking parser). Using eval() here is acceptable
-    only as a stub for local testing — it must NOT ship to production because
-    eval() can execute arbitrary Python code.
-    """
-    expression = args.get("expression", "")
-    try:
-        # WARNING: eval() is unsafe — see TODO above.
-        result = eval(expression, {"__builtins__": {}}, {})
-        return str(result)
-    except Exception as e:
-        return f"Calculator error: {e}"
-
-
-def fake_search(args: dict) -> str:
-    """
-    Stub web-search tool.  Returns a canned response so the ReAct loop can be
-    tested end-to-end before Student A's real search tool is wired in.
-    """
-    query = args.get("query", "")
-    return (
-        f'[Fake search result for "{query}"] '
-        "According to Wikipedia, the answer you're looking for can be found "
-        "by consulting a reliable source. (This is a stub — real search "
-        "results will appear once Student A's tool is integrated.)"
-    )
+from tools.registry import get_all_tool_descriptions, execute_tool, TOOL_REGISTRY
 
 
 # ---------------------------------------------------------------------------
-# Registry — maps tool names to their callable + human-readable description.
-# Student A adds real tools here; the rest of the codebase doesn't change.
+# Argument-shape hints — tells the LLM what JSON keys each tool expects.
+# These are appended to each tool's description in the system prompt so the
+# model knows how to form the Action Input JSON.
 # ---------------------------------------------------------------------------
 
-TOOL_REGISTRY: dict[str, dict] = {
-    "calculator": {
-        "fn": calculator,
-        "description": (
-            "Evaluates a math expression. "
-            'Input: {"expression": "<math expression>"} — '
-            "e.g. {\"expression\": \"47 * 8\"}"
-        ),
-    },
-    "fake_search": {
-        "fn": fake_search,
-        "description": (
-            "Searches the web (stub). "
-            'Input: {"query": "<search query>"} — '
-            "e.g. {\"query\": \"capital of France\"}"
-        ),
-    },
+_ARG_HINTS: dict[str, str] = {
+    "calculator":   'Input: {"expression": "<math expression>"} — e.g. {"expression": "47 * 8"}',
+    "wikipedia":    'Input: {"query": "<search query>"} — e.g. {"query": "Artificial intelligence"}',
+    "web_search":   'Input: {"query": "<search query>"} — e.g. {"query": "capital of France"}',
+    "python_repl":  'Input: {"code": "<python code>"} — e.g. {"code": "print(2 + 2)"}',
+    "sql_query":    'Input: {"query": "<SELECT SQL query>"} — e.g. {"query": "SELECT * FROM users LIMIT 5"}',
 }
 
 
 def tool_descriptions() -> str:
     """
     Render all registered tools into a numbered list suitable for injection
-    into the LLM system prompt.  The agent calls this once when building the
-    prompt, so adding a new tool to TOOL_REGISTRY is all that's needed.
+    into the LLM system prompt.  Generated dynamically from the real tool
+    registry so adding/removing a tool in ``registry.py`` automatically
+    updates the agent's available actions.
+
+    Returns a multi-line string like:
+        1. calculator — Evaluates a mathematical expression ...
+           Input: {"expression": "<math expression>"}
+        2. wikipedia — Retrieves a concise summary ...
+           Input: {"query": "<search query>"}
+        ...
     """
-    lines = []
-    for i, (name, meta) in enumerate(TOOL_REGISTRY.items(), start=1):
-        lines.append(f"{i}. {name} — {meta['description']}")
+    descriptions = get_all_tool_descriptions()  # list of {"name": ..., "description": ...}
+    lines: list[str] = []
+    for i, desc in enumerate(descriptions, start=1):
+        name = desc["name"]
+        text = desc["description"]
+        hint = _ARG_HINTS.get(name, "")
+        if hint:
+            lines.append(f"{i}. {name} — {text}\n   {hint}")
+        else:
+            lines.append(f"{i}. {name} — {text}")
     return "\n".join(lines)
 
 
 def run_tool(name: str, args: dict) -> str:
     """
-    Dispatch a tool call by name.  Returns the tool's string output, or an
-    error message if the tool is unknown or raises an exception.
+    Execute a tool by name with the given arguments dict.
 
-    This is the ONLY function the agent loop calls — it never touches
-    TOOL_REGISTRY directly, keeping the coupling minimal.
+    This is the ONLY function the agent loop calls.  It:
+    1. Unpacks ``args`` (a dict parsed from the LLM's JSON) into **kwargs
+       expected by the real tool's ``execute()`` method.
+    2. Calls ``execute_tool()`` from the real registry, which returns a
+       ``ToolOutput`` Pydantic model (always — never raises).
+    3. Normalises the result to a plain string for the Observation field:
+       - On success: JSON-serialises ``ToolOutput.data`` (or str() if not
+         JSON-serialisable) so the model can parse structured results.
+       - On failure: returns a human-readable error string so the model
+         can self-correct on the next turn.
     """
+    # --- Guard: unknown tool ---
     if name not in TOOL_REGISTRY:
-        return f"Error: unknown tool '{name}'. Available tools: {list(TOOL_REGISTRY.keys())}"
+        available = list(TOOL_REGISTRY.keys())
+        return f"Error: unknown tool '{name}'. Available tools: {available}"
+
+    # --- Execute via the real registry ---
+    # execute_tool() takes **kwargs, so we unpack the args dict.
     try:
-        return TOOL_REGISTRY[name]["fn"](args)
-    except Exception as e:
-        # Catch tool-level exceptions so a single broken tool doesn't crash
-        # the whole agent loop.
-        return f"Tool '{name}' raised an error: {e}"
+        output = execute_tool(name, **args)
+    except Exception as exc:
+        # Defensive: execute_tool already catches internally, but just in case.
+        return f"Error running tool '{name}': {exc}"
+
+    # --- Normalise ToolOutput → plain string ---
+    if not output.success:
+        return f"Error running tool '{name}': {output.error_message}"
+
+    # Convert the data payload to a string the LLM can reason about.
+    data = output.data
+    if data is None:
+        return "(tool returned no data)"
+    if isinstance(data, str):
+        return data
+    # For dicts, lists, numbers — JSON-serialise for clean formatting.
+    try:
+        return json.dumps(data, indent=2, ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        return str(data)

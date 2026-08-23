@@ -35,9 +35,9 @@ from .trajectory_logger import TrajectoryLogger
 # Tuneable constants — change these without touching the loop logic
 # ---------------------------------------------------------------------------
 
-# The Groq-hosted model to use.  Confirmed available as a production model
+# The Groq-hosted model to use.  Updated to a currently available model
 # on console.groq.com/docs/models (as of Aug 2026).
-MODEL: str = "llama-3.3-70b-versatile"
+MODEL: str = "qwen/qwen3.6-27b"
 
 # Safety cap: if the model hasn't produced a Final Answer after this many
 # iterations, we stop the loop and return status "max_steps_reached".
@@ -92,6 +92,9 @@ Final Answer: <the final answer to the user's task>
 5. Action Input MUST be valid JSON (use double quotes for keys and strings).
 6. Do NOT invent tools that are not listed above.
 7. Do NOT output multiple Thought/Action blocks in a single response.
+8. STOP generating text IMMEDIATELY after the Final Answer line.
+   Do NOT add any commentary, verification, self-checks, or extra text
+   after Final Answer.  The very last thing you write must be the answer.
 """
 
 
@@ -105,17 +108,39 @@ Final Answer: <the final answer to the user's task>
 # field can span multiple lines.
 
 _ACTION_RE = re.compile(
-    r"Thought:\s*(?P<thought>.+?)\n\s*"
+    r"(?:Thought:\s*(?P<thought>.+?)\n\s*)?"
     r"Action:\s*(?P<action>.+?)\n\s*"
     r"Action Input:\s*(?P<action_input>.+)",
     re.DOTALL,
 )
 
 _FINAL_RE = re.compile(
-    r"Thought:\s*(?P<thought>.+?)\n\s*"
+    r"(?:Thought:\s*(?P<thought>.+?)\n\s*)?"
     r"Final Answer:\s*(?P<final_answer>.+)",
     re.DOTALL,
 )
+
+
+# Lines that indicate the model is "rambling" after the real answer.
+# We truncate the final_answer at the first occurrence of any of these.
+_RAMBLE_RE = re.compile(
+    r"\n\s*(?:"
+    r"Wait[,.]|Done[.!]|Check[:.!]|Let'?s |I will |I'm |All good|Proceed"
+    r"|Output match|\(Self-Correct|\[Output|Thought:|Action:|I have "
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _clean_final_answer(answer: str) -> str:
+    """
+    Truncate the model's final answer at the first line that looks like
+    internal monologue rather than part of the actual answer.
+    """
+    m = _RAMBLE_RE.search(answer)
+    if m:
+        answer = answer[: m.start()]
+    return answer.strip()
 
 
 def _parse_llm_output(raw: str) -> dict[str, Any]:
@@ -132,38 +157,64 @@ def _parse_llm_output(raw: str) -> dict[str, Any]:
     loop can still continue (the tool will likely return an error, which gives
     the model a chance to self-correct on the next turn).
     """
-    # Try Final Answer first — it's the shorter pattern and we want to
-    # prioritise ending the loop when the model is ready.
-    m = _FINAL_RE.search(raw)
-    if m:
-        return {
-            "type": "final",
-            "thought": m.group("thought").strip(),
-            "final_answer": m.group("final_answer").strip(),
-        }
+    # Extract <think> content if present, as reasoning models (DeepSeek/Qwen) emit this.
+    think_content = ""
+    think_match = re.search(r"<think>(.*?)</think>", raw, flags=re.DOTALL)
+    if think_match:
+        think_content = think_match.group(1).strip()
+        # Remove the <think> block from raw so it doesn't interfere with parsing
+        raw = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL).strip()
 
-    m = _ACTION_RE.search(raw)
-    if m:
-        thought = m.group("thought").strip()
-        action = m.group("action").strip()
-        raw_input = m.group("action_input").strip()
+    # Also handle unclosed <think> tags (model got cut off mid-think).
+    # Strip the opening tag and treat everything after it as think content.
+    unclosed = re.search(r"<think>(.*)", raw, flags=re.DOTALL)
+    if unclosed and "</think>" not in raw:
+        think_content = unclosed.group(1).strip()
+        raw = raw[: unclosed.start()].strip()
 
-        # Attempt to JSON-parse the action input.
-        try:
-            action_input = json.loads(raw_input)
-        except json.JSONDecodeError:
-            # Safe fallback: wrap the unparseable string so the tool at least
-            # receives *something* and can return a meaningful error.
-            action_input = {"raw_input": raw_input}
+    # Try to parse the text OUTSIDE <think> first.  If nothing remains
+    # (common with reasoning models that put everything inside <think>),
+    # fall back to parsing the think_content itself.
+    candidates = [raw] if raw else []
+    if think_content:
+        candidates.append(think_content)
 
-        return {
-            "type": "action",
-            "thought": thought,
-            "action": action,
-            "action_input": action_input,
-        }
+    for text in candidates:
+        # Try Final Answer first — it's the shorter pattern and we want to
+        # prioritise ending the loop when the model is ready.
+        m = _FINAL_RE.search(text)
+        if m:
+            thought = m.group("thought")
+            thought = thought.strip() if thought else think_content
+            return {
+                "type": "final",
+                "thought": thought,
+                "final_answer": _clean_final_answer(m.group("final_answer")),
+            }
 
-    # Neither pattern matched — the model deviated from the format.
+        m = _ACTION_RE.search(text)
+        if m:
+            thought = m.group("thought")
+            thought = thought.strip() if thought else think_content
+            action = m.group("action").strip()
+            raw_input = m.group("action_input").strip()
+
+            # Attempt to JSON-parse the action input.
+            try:
+                action_input = json.loads(raw_input)
+            except json.JSONDecodeError:
+                # Safe fallback: wrap the unparseable string so the tool at least
+                # receives *something* and can return a meaningful error.
+                action_input = {"raw_input": raw_input}
+
+            return {
+                "type": "action",
+                "thought": thought,
+                "action": action,
+                "action_input": action_input,
+            }
+
+    # Neither pattern matched anywhere — the model deviated from the format.
     return {"type": "error", "raw": raw}
 
 
@@ -221,6 +272,7 @@ class ReActAgent:
                     *messages,
                 ],
                 max_tokens=MAX_TOKENS,
+                stop=["\nObservation:"],
             )
             raw_text = response.choices[0].message.content or ""
 

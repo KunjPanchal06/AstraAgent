@@ -34,3 +34,6 @@ dist-ssr
 __pycache__/
 *.pyc
 Backend/react/trajectories/
+Backend/react/tests/
+INTEGRATION_REPORT.md
+test.txt
